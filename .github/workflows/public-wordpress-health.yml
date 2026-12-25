@@ -23,6 +23,8 @@ jobs:
     name: "wordpress ${{ matrix.site }}"
     runs-on: ubuntu-latest
     timeout-minutes: 3
+    outputs:
+      app_transport: ${{ steps.primary.outputs.app_transport }}
     strategy:
       fail-fast: false
       matrix:
@@ -37,9 +39,10 @@ jobs:
       TARGET_URL: ${{ matrix.target }}
     steps:
       - name: Check published site from independent GitHub network
+        id: primary
         shell: python
         run: |
-          import os, subprocess, sys
+          import os, subprocess, sys, time
 
           def phase(rc, timing):
               dns, tcp, tls, first, total, redirects = timing
@@ -63,7 +66,7 @@ jobs:
                   return 'timeout after DNS, before connection completed'
               return 'timeout before DNS completion was recorded'
 
-          def check(url):
+          def check(url, first_attempt=False):
               fmt = ('%{http_code} %{time_namelookup} %{time_connect} %{time_appconnect} '
                      '%{time_starttransfer} %{time_total} %{num_redirects}')
               p = subprocess.run([
@@ -81,9 +84,56 @@ jobs:
               timing = [float(x) for x in parts[1:]]
               labels = ['dns_s','connect_s','tls_s','first_byte_s','total_s','redirects']
               print(f'HTTP {code:03d} curl={p.returncode}', *(f'{k}={v:g}' for k,v in zip(labels,timing)))
+              # A GET may be repeated once only if no HTTP or TLS session was established.
+              if (first_attempt and url == 'https://calorietoken.net/calorieapp/'
+                      and p.returncode in (6, 7, 28) and code == 0
+                      and timing[2] == timing[3] == timing[5] == 0):
+                  print(f'::warning::Initial connection failed: {phase(p.returncode, timing)}')
+                  with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as out:
+                      print('app_transport=yes', file=out)
+                  time.sleep(4)
+                  print('One recheck from original runner')
+                  again = check(url)
+                  if again:
+                      print('Standalone app control from original runner (diagnostic only)')
+                      check('https://app.calorietoken.net/')
+                  else:
+                      print('::warning::WordPress app page recovered on retry')
+                  return again
               if p.returncode or code != 200:
                   print(f'::error::{phase(p.returncode, timing)} (curl {p.returncode}, HTTP {code:03d})')
                   return p.returncode or 1
               return 0
 
-          sys.exit(check(os.environ['TARGET_URL']))
+          sys.exit(check(os.environ['TARGET_URL'], first_attempt=True))
+
+  app-comparison:
+    name: CalorieApp independent comparison
+    needs: wordpress-public
+    # Compare on a transport incident or when the check itself is updated.
+    if: ${{ !cancelled() && (needs.wordpress-public.outputs.app_transport == 'yes' || github.event_name == 'push') }}
+    runs-on: windows-latest
+    timeout-minutes: 3
+    steps:
+      - name: Compare WordPress page and standalone app on a separate runner
+        shell: python
+        run: |
+          import os, subprocess, sys
+          failed = False
+          for label, url in [('WordPress', 'https://calorietoken.net/calorieapp/'),
+                             ('Standalone', 'https://app.calorietoken.net/')]:
+              fmt = ('%{http_code} dns_s=%{time_namelookup} connect_s=%{time_connect} '
+                     'tls_s=%{time_appconnect} first_byte_s=%{time_starttransfer} '
+                     'total_s=%{time_total} redirects=%{num_redirects}')
+              p = subprocess.run([
+                  'curl.exe', '--disable', '--silent', '--location', '--proto', '=https',
+                  '--proto-redir', '=https', '--max-redirs', '2', '--connect-timeout', '8',
+                  '--max-time', '15', '--retry', '0', '--user-agent',
+                  'CalorieToken-External-Reachability/1.0', '--output', os.devnull,
+                  '--write-out', fmt, url
+              ], capture_output=True, text=True, timeout=22)
+              print(f'{label} curl={p.returncode} HTTP {p.stdout.strip()}')
+              if p.returncode or not p.stdout.startswith('200 '):
+                  print(f'::error::{label} failed on comparison runner')
+                  failed = True
+          sys.exit(int(failed))
