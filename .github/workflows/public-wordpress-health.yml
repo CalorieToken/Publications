@@ -37,19 +37,53 @@ jobs:
       TARGET_URL: ${{ matrix.target }}
     steps:
       - name: Check published site from independent GitHub network
-        shell: bash
+        shell: python
         run: |
-          set -euo pipefail
-          http_code="$(
-            curl --silent --show-error --location \
-              --proto '=https' --proto-redir '=https' --max-redirs 2 \
-              --connect-timeout 8 --max-time 15 --retry 0 \
-              --user-agent 'CalorieToken-External-Reachability/1.0' \
-              --output /dev/null --write-out '%{http_code}' \
-              "$TARGET_URL"
-          )"
-          echo "Independent GET: ${TARGET_URL}; final HTTP: ${http_code}"
-          if [[ "$http_code" != "200" ]]; then
-            echo "::error::The public page did not respond with HTTP 200 (got ${http_code})."
-            exit 1
-          fi
+          import os, subprocess, sys
+
+          def phase(rc, timing):
+              dns, tcp, tls, first, total, redirects = timing
+              if rc == 6:
+                  return 'DNS resolution failed'
+              if rc == 7:
+                  return 'connection failed'
+              if rc in (35, 51, 60):
+                  return 'TLS or certificate verification failed'
+              if rc != 28:
+                  return 'transfer error' if rc else 'unexpected HTTP response'
+              if redirects:
+                  return 'timeout during redirect chain'
+              if first:
+                  return 'timeout after first byte'
+              if tls:
+                  return 'timeout after TLS, before first byte'
+              if tcp:
+                  return 'timeout after connection, before TLS completed'
+              if dns:
+                  return 'timeout after DNS, before connection completed'
+              return 'timeout before DNS completion was recorded'
+
+          def check(url):
+              fmt = ('%{http_code} %{time_namelookup} %{time_connect} %{time_appconnect} '
+                     '%{time_starttransfer} %{time_total} %{num_redirects}')
+              p = subprocess.run([
+                  'curl', '--disable', '--silent', '--location', '--proto', '=https',
+                  '--proto-redir', '=https', '--max-redirs', '2', '--connect-timeout', '8',
+                  '--max-time', '15', '--retry', '0', '--user-agent',
+                  'CalorieToken-External-Reachability/1.0', '--output', os.devnull,
+                  '--write-out', fmt, url
+              ], capture_output=True, text=True, timeout=22)
+              parts = p.stdout.split()
+              if len(parts) != 7:
+                  print(f'::error::Incomplete timing data (curl {p.returncode})')
+                  return 1
+              code = int(parts[0])
+              timing = [float(x) for x in parts[1:]]
+              labels = ['dns_s','connect_s','tls_s','first_byte_s','total_s','redirects']
+              print(f'HTTP {code:03d} curl={p.returncode}', *(f'{k}={v:g}' for k,v in zip(labels,timing)))
+              if p.returncode or code != 200:
+                  print(f'::error::{phase(p.returncode, timing)} (curl {p.returncode}, HTTP {code:03d})')
+                  return p.returncode or 1
+              return 0
+
+          sys.exit(check(os.environ['TARGET_URL']))
